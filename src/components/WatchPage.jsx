@@ -1,4 +1,4 @@
-import React, { useEffect, useMemo, useRef, useState } from 'react';
+import React, { useEffect, useMemo, useState } from 'react';
 import {
   Bell,
   CheckCircle2,
@@ -11,7 +11,6 @@ import {
   Pin,
   MessageSquare,
 } from 'lucide-react';
-import VideoPlayer from './VideoPlayer.jsx';
 import { VideoCard } from './VideoCard.jsx';
 import { initials, parseTimestampToSeconds } from '../utils/format.js';
 
@@ -20,9 +19,7 @@ export default function WatchPage({
   initialVideo,
   library,
   theaterMode,
-  onToggleTheater,
-  onToggleAmbient,
-  onToggleAutoplay,
+  playerSlotRef,
   onPlayVideo,
   onOpenChannel,
   onToggleLike,
@@ -32,7 +29,8 @@ export default function WatchPage({
   onOpenSavePlaylist,
   onOpenDownload,
   onShare,
-  onSaveProgress,
+  onToggleAutoplay,
+  onSeekTo,
   onVideoLoaded,
 }) {
   const [data, setData] = useState(null);
@@ -41,7 +39,6 @@ export default function WatchPage({
   const [commentCount, setCommentCount] = useState('');
   const [descExpanded, setDescExpanded] = useState(false);
   const [relatedFilter, setRelatedFilter] = useState('All');
-  const videoElRef = useRef(null);
 
   const minDuration = library.settings?.minDurationSec ?? 66;
 
@@ -87,7 +84,6 @@ export default function WatchPage({
   const isSubscribed = Boolean(
     video.channelId && library.subscriptions?.some((c) => c.id === video.channelId)
   );
-  const savedProgress = library.progress?.[video.id]?.currentTime || 0;
 
   const filteredRelated = useMemo(() => {
     const list = data?.related || [];
@@ -106,11 +102,8 @@ export default function WatchPage({
 
   const handleTimestampSeek = (ts) => {
     const secs = parseTimestampToSeconds(ts);
-    if (videoElRef.current) {
-      videoElRef.current.currentTime = secs;
-      videoElRef.current.play?.().catch(() => {});
-      window.scrollTo({ top: 0, behavior: 'smooth' });
-    }
+    onSeekTo?.(secs);
+    window.scrollTo({ top: 0, behavior: 'smooth' });
   };
 
   const renderDescriptionWithTimestamps = (text = '') => {
@@ -135,29 +128,19 @@ export default function WatchPage({
     );
   };
 
-  const playerEl = (
-    <VideoPlayer
-      videoId={videoId}
-      thumbnail={video.thumbnail || initialVideo?.thumbnail}
-      playback={data?.playback}
-      initialTime={savedProgress}
-      theaterMode={theaterMode}
-      ambientMode={library.settings?.ambientMode !== false}
-      autoplay={library.settings?.autoplay !== false}
-      onToggleTheater={onToggleTheater}
-      onToggleAmbient={onToggleAmbient}
-      onNext={() => {
-        const nextVid = data?.related?.[0];
-        if (nextVid) onPlayVideo(nextVid);
-      }}
-      onProgress={(cur, dur) => onSaveProgress?.(video.id, cur, dur)}
-      onVideoRefReady={(el) => (videoElRef.current = el)}
+  // Dedicated 16:9 slot where App's single persistent <VideoPlayer> docks without unmounting!
+  const playerPlaceholder = (
+    <div
+      ref={playerSlotRef}
+      id="jx-player-anchor"
+      className={`yt-player-slot ${theaterMode ? 'theater' : ''}`}
+      aria-label="Video player slot"
     />
   );
 
   const metaAndComments = (
     <div className="yt-watch-primary">
-      {!theaterMode && playerEl}
+      {!theaterMode && playerPlaceholder}
 
       <h1 className="yt-watch-title">{video.title}</h1>
 
@@ -331,18 +314,13 @@ export default function WatchPage({
                   className="yt-comment-avatar"
                 />
               ) : (
-                <div
-                  className="yt-card-avatar"
-                  style={{ width: 40, height: 40 }}
-                >
+                <div className="yt-card-avatar" style={{ width: 40, height: 40 }}>
                   {initials(c.authorName)}
                 </div>
               )}
               <div style={{ flex: 1, minWidth: 0 }}>
                 <div className="yt-comment-author">
-                  <span
-                    className={c.isChannelOwner ? 'yt-comment-owner-pill' : ''}
-                  >
+                  <span className={c.isChannelOwner ? 'yt-comment-owner-pill' : ''}>
                     {c.authorName}
                   </span>
                   {c.isPinned && (
@@ -446,7 +424,7 @@ export default function WatchPage({
   if (theaterMode) {
     return (
       <div className="yt-watch-page theater">
-        <div className="yt-watch-theater-band">{playerEl}</div>
+        <div className="yt-watch-theater-band">{playerPlaceholder}</div>
         <div className="yt-watch-theater-body">
           {metaAndComments}
           {relatedSidebar}

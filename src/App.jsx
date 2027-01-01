@@ -15,6 +15,7 @@ import Header from './components/Header.jsx';
 import Sidebar from './components/Sidebar.jsx';
 import { VideoCard, VideoGridSkeleton } from './components/VideoCard.jsx';
 import WatchPage from './components/WatchPage.jsx';
+import VideoPlayer from './components/VideoPlayer.jsx';
 import ChannelPage from './components/ChannelPage.jsx';
 import {
   DownloadsView,
@@ -66,9 +67,12 @@ export default function App() {
   const [searchResults, setSearchResults] = useState([]);
   const [searchLoading, setSearchLoading] = useState(false);
 
-  // Active watch & channel
+  // Active persistent video & channel
   const [activeVideo, setActiveVideo] = useState(null);
-  const [miniVideo, setMiniVideo] = useState(null);
+  const [activeVideoMeta, setActiveVideoMeta] = useState(null); // { playback, downloads, related }
+  const [isPlayingNow, setIsPlayingNow] = useState(false);
+  const [seekSignal, setSeekSignal] = useState(null);
+  const [playerRect, setPlayerRect] = useState(null);
   const [activeChannel, setActiveChannel] = useState(null);
 
   // Modals & toast
@@ -79,6 +83,44 @@ export default function App() {
 
   const chipsRef = useRef(null);
   const toastTimerRef = useRef(null);
+  const playerSlotRef = useRef(null);
+
+  // Keep browser tab title updated while playing in background tabs
+  useEffect(() => {
+    if (activeVideo?.title) {
+      document.title = `${isPlayingNow ? '▶ ' : ''}${activeVideo.title} — JX Tube`;
+    } else {
+      document.title = 'JX Tube — Ad-Free Video Streaming';
+    }
+  }, [activeVideo?.title, isPlayingNow]);
+
+  // Measure the Watch page anchor slot so the persistent player docks seamlessly without unmounting
+  useEffect(() => {
+    if (view !== 'watch' || !activeVideo) return;
+    const measure = () => {
+      const el = playerSlotRef.current;
+      if (!el) return;
+      const r = el.getBoundingClientRect();
+      setPlayerRect({
+        top: r.top + window.scrollY,
+        left: r.left + window.scrollX,
+        width: r.width,
+        height: r.height,
+      });
+    };
+    measure();
+    const t1 = setTimeout(measure, 60);
+    const t2 = setTimeout(measure, 240);
+    const ro = new ResizeObserver(measure);
+    if (playerSlotRef.current) ro.observe(playerSlotRef.current);
+    window.addEventListener('resize', measure);
+    return () => {
+      clearTimeout(t1);
+      clearTimeout(t2);
+      ro.disconnect();
+      window.removeEventListener('resize', measure);
+    };
+  }, [view, activeVideo?.id, theaterMode, sidebarExpanded]);
 
   const showToast = useCallback((msg) => {
     setToast(msg);
@@ -151,7 +193,6 @@ export default function App() {
       if (!q) return;
       setSearchQuery(q);
       setSearchFilter(filter);
-      if (activeVideo && view === 'watch') setMiniVideo(activeVideo);
       setView('search');
       setSearchLoading(true);
       window.scrollTo({ top: 0, behavior: 'smooth' });
@@ -167,37 +208,29 @@ export default function App() {
         setSearchLoading(false);
       }
     },
-    [activeVideo, view, minDuration]
+    [minDuration]
   );
 
-  // Navigation helpers
-  const navigateTo = useCallback(
-    (nextView) => {
-      if (view === 'watch' && activeVideo && nextView !== 'watch') {
-        setMiniVideo(activeVideo);
-      }
-      setView(nextView);
-      setDrawerOpen(false);
-      window.scrollTo({ top: 0, behavior: 'smooth' });
-    },
-    [view, activeVideo]
-  );
+  // Navigation helpers (persistent player automatically docks into mini mode when leaving Watch!)
+  const navigateTo = useCallback((nextView) => {
+    setView(nextView);
+    setDrawerOpen(false);
+    window.scrollTo({ top: 0, behavior: 'smooth' });
+  }, []);
 
-  const handleSelectCategory = useCallback(
-    (cat) => {
-      setActiveCategory(cat);
-      if (view === 'watch' && activeVideo) setMiniVideo(activeVideo);
-      setView('home');
-      setDrawerOpen(false);
-      window.scrollTo({ top: 0, behavior: 'smooth' });
-    },
-    [view, activeVideo]
-  );
+  const handleSelectCategory = useCallback((cat) => {
+    setActiveCategory(cat);
+    setView('home');
+    setDrawerOpen(false);
+    window.scrollTo({ top: 0, behavior: 'smooth' });
+  }, []);
 
   const handlePlayVideo = useCallback(
     (video) => {
       if (!video?.id) return;
-      setMiniVideo(null);
+      if (activeVideo?.id !== video.id) {
+        setActiveVideoMeta(null);
+      }
       setActiveVideo(video);
       setView('watch');
       setDrawerOpen(false);
@@ -215,20 +248,16 @@ export default function App() {
         };
       });
     },
-    [updateLibrary]
+    [updateLibrary, activeVideo?.id]
   );
 
-  const handleOpenChannel = useCallback(
-    (channelId, initialChannel) => {
-      if (!channelId) return;
-      if (view === 'watch' && activeVideo) setMiniVideo(activeVideo);
-      setActiveChannel({ id: channelId, initial: initialChannel });
-      setView('channel');
-      setDrawerOpen(false);
-      window.scrollTo({ top: 0, behavior: 'smooth' });
-    },
-    [view, activeVideo]
-  );
+  const handleOpenChannel = useCallback((channelId, initialChannel) => {
+    if (!channelId) return;
+    setActiveChannel({ id: channelId, initial: initialChannel });
+    setView('channel');
+    setDrawerOpen(false);
+    window.scrollTo({ top: 0, behavior: 'smooth' });
+  }, []);
 
   // Library actions
   const handleToggleLike = useCallback(
@@ -564,10 +593,7 @@ export default function App() {
               initialVideo={activeVideo}
               library={library}
               theaterMode={theaterMode}
-              onToggleTheater={() => setTheaterMode((t) => !t)}
-              onToggleAmbient={() =>
-                handleUpdateSettings({ ambientMode: library.settings?.ambientMode === false })
-              }
+              playerSlotRef={playerSlotRef}
               onToggleAutoplay={() =>
                 handleUpdateSettings({ autoplay: library.settings?.autoplay === false })
               }
@@ -580,8 +606,11 @@ export default function App() {
               onOpenSavePlaylist={(vid) => setPlaylistModalVideo(vid)}
               onOpenDownload={(vid, dl) => setDownloadModal({ video: vid, downloads: dl })}
               onShare={handleShare}
-              onSaveProgress={handleSaveProgress}
-              onVideoLoaded={(fullVid) => setActiveVideo(fullVid)}
+              onSeekTo={(seconds) => setSeekSignal({ seconds, id: Date.now() })}
+              onVideoLoaded={(fullVid, fullJson) => {
+                setActiveVideo(fullVid);
+                setActiveVideoMeta(fullJson);
+              }}
             />
           )}
 
@@ -731,55 +760,84 @@ export default function App() {
         </main>
       </div>
 
-      {/* Floating Mini-Player when browsing away from Watch page */}
-      {miniVideo && view !== 'watch' && (
-        <div className="yt-mini-player">
-          <div
-            className="yt-mini-video-wrap"
-            onClick={() => handlePlayVideo(miniVideo)}
-            title="Return to full player"
-          >
-            <img src={miniVideo.thumbnail} alt={miniVideo.title} />
-            <div
-              style={{
-                position: 'absolute',
-                inset: 0,
-                background: 'linear-gradient(transparent 40%, rgba(0,0,0,0.65))',
-                display: 'flex',
-                alignItems: 'center',
-                justifyContent: 'center',
+      {/* Single Persistent Live VideoPlayer — docks over Watch slot OR bottom-right Mini-Player without ever unmounting! */}
+      {activeVideo && (
+        <div
+          className={`yt-persistent-player ${view === 'watch' ? 'docked' : 'mini'}`}
+          style={
+            view === 'watch' && playerRect
+              ? {
+                  position: 'absolute',
+                  top: `${playerRect.top}px`,
+                  left: `${playerRect.left}px`,
+                  width: `${playerRect.width}px`,
+                  height: `${playerRect.height}px`,
+                  zIndex: 25,
+                }
+              : view === 'watch'
+                ? { visibility: 'hidden', position: 'fixed', width: 0, height: 0 }
+                : undefined
+          }
+        >
+          <div className="yt-persistent-media">
+            <VideoPlayer
+              video={activeVideo}
+              playback={activeVideoMeta?.playback}
+              initialTime={library.progress?.[activeVideo.id]?.currentTime || 0}
+              isMini={view !== 'watch'}
+              theaterMode={theaterMode}
+              ambientMode={library.settings?.ambientMode !== false}
+              autoplay={library.settings?.autoplay !== false}
+              onToggleTheater={() => setTheaterMode((t) => !t)}
+              onToggleAmbient={() =>
+                handleUpdateSettings({ ambientMode: library.settings?.ambientMode === false })
+              }
+              onNext={() => {
+                const nextVid = activeVideoMeta?.related?.[0];
+                if (nextVid) handlePlayVideo(nextVid);
               }}
-            >
-              <div
-                style={{
-                  width: 44,
-                  height: 44,
-                  borderRadius: '50%',
-                  background: 'var(--jx-accent)',
-                  color: 'var(--jx-accent-ink)',
-                  display: 'flex',
-                  alignItems: 'center',
-                  justifyContent: 'center',
-                }}
-              >
-                <Maximize2 size={18} />
+              onExpandMini={() => setView('watch')}
+              onCloseMini={() => {
+                setActiveVideo(null);
+                setActiveVideoMeta(null);
+                setIsPlayingNow(false);
+              }}
+              onProgress={(cur, dur) => handleSaveProgress(activeVideo.id, cur, dur)}
+              onPlayingChange={(p) => setIsPlayingNow(p)}
+              seekSignal={seekSignal}
+            />
+          </div>
+
+          {view !== 'watch' && (
+            <div className="yt-mini-info">
+              <div className="yt-mini-title" onClick={() => setView('watch')}>
+                <strong>{activeVideo.title}</strong>
+                <span>{activeVideo.channelName || 'JX Tube'}</span>
               </div>
+              <button
+                className="yt-icon-btn"
+                style={{ width: 30, height: 30 }}
+                onClick={() => setView('watch')}
+                title="Expand to Watch page"
+                aria-label="Expand mini player"
+              >
+                <Maximize2 size={15} />
+              </button>
+              <button
+                className="yt-icon-btn"
+                style={{ width: 30, height: 30 }}
+                onClick={() => {
+                  setActiveVideo(null);
+                  setActiveVideoMeta(null);
+                  setIsPlayingNow(false);
+                }}
+                title="Close player"
+                aria-label="Close mini player"
+              >
+                <X size={16} />
+              </button>
             </div>
-          </div>
-          <div className="yt-mini-info">
-            <div className="yt-mini-title" onClick={() => handlePlayVideo(miniVideo)}>
-              <strong>{miniVideo.title}</strong>
-              <span>{miniVideo.channelName}</span>
-            </div>
-            <button
-              className="yt-icon-btn"
-              style={{ width: 32, height: 32 }}
-              onClick={() => setMiniVideo(null)}
-              aria-label="Close mini player"
-            >
-              <X size={16} />
-            </button>
-          </div>
+          )}
         </div>
       )}
 

@@ -14,43 +14,78 @@ import {
   ShieldCheck,
   Sparkles,
   Check,
+  Maximize2,
+  X,
 } from 'lucide-react';
 import { formatTime } from '../utils/format.js';
 
 const SPEEDS = [0.25, 0.5, 0.75, 1, 1.25, 1.5, 1.75, 2];
+const AUTO_HIDE_MS = 2000; // Hide controls strictly after 2 seconds of no mouse movement
+
+// Load YouTube IFrame API once globally so custom neon-green controls work even on embed fallback
+let ytApiPromise = null;
+function loadYouTubeIframeAPI() {
+  if (window.YT?.Player) return Promise.resolve(window.YT);
+  if (ytApiPromise) return ytApiPromise;
+  ytApiPromise = new Promise((resolve) => {
+    const prev = window.onYouTubeIframeAPIReady;
+    window.onYouTubeIframeAPIReady = () => {
+      if (typeof prev === 'function') prev();
+      resolve(window.YT);
+    };
+    const existing = document.querySelector('script[src*="youtube.com/iframe_api"]');
+    if (!existing) {
+      const s = document.createElement('script');
+      s.src = 'https://www.youtube.com/iframe_api';
+      s.async = true;
+      document.head.appendChild(s);
+    }
+  });
+  return ytApiPromise;
+}
 
 export default function VideoPlayer({
-  videoId,
-  thumbnail,
+  video,
   playback,
   initialTime = 0,
-  theaterMode,
-  ambientMode,
-  autoplay,
+  isMini = false,
+  theaterMode = false,
+  ambientMode = true,
+  autoplay = true,
   onToggleTheater,
   onToggleAmbient,
   onNext,
+  onExpandMini,
+  onCloseMini,
   onProgress,
-  onVideoRefReady,
+  onPlayingChange,
+  seekSignal,
 }) {
+  const videoId = video?.id || '';
+  const thumbnail = video?.thumbnail || '';
+
   const frameRef = useRef(null);
   const videoRef = useRef(null);
+  const ytContainerRef = useRef(null);
+  const ytPlayerRef = useRef(null);
   const scrubRef = useRef(null);
   const hideTimerRef = useRef(null);
   const savedOnceRef = useRef(false);
+  const userPausedRef = useRef(false);
+  const ytPollRef = useRef(null);
 
   const [mode, setMode] = useState(
     playback?.hasDirectStream ? 'direct' : 'embed'
   );
   const [selectedItag, setSelectedItag] = useState(playback?.defaultItag || null);
   const [playing, setPlaying] = useState(false);
-  const [buffering, setBuffering] = useState(false);
+  const [buffering, setBuffering] = useState(true);
   const [currentTime, setCurrentTime] = useState(0);
   const [duration, setDuration] = useState(0);
   const [buffered, setBuffered] = useState(0);
   const [volume, setVolume] = useState(() => {
     const saved = Number(localStorage.getItem('jx-tube-vol'));
-    return Number.isFinite(saved) ? saved : 0.85;
+    return Number.isFinite(saved) && saved >= 0 && saved <= 1 ? saved : 0.85;
   });
   const [muted, setMuted] = useState(false);
   const [rate, setRate] = useState(1);
@@ -61,69 +96,180 @@ export default function VideoPlayer({
   const [hoverPct, setHoverPct] = useState(0);
   const [flashIcon, setFlashIcon] = useState(null);
 
-  useEffect(() => {
-    if (videoRef.current) onVideoRefReady?.(videoRef.current);
-  }, [onVideoRefReady, mode]);
+  // Refs for latest callback values inside timers / listeners
+  const playingRef = useRef(playing);
+  const settingsOpenRef = useRef(settingsOpen);
+  const autoplayRef = useRef(autoplay);
+  const onNextRef = useRef(onNext);
+  const onProgressRef = useRef(onProgress);
 
   useEffect(() => {
+    playingRef.current = playing;
+    onPlayingChange?.(playing);
+  }, [playing, onPlayingChange]);
+
+  useEffect(() => {
+    settingsOpenRef.current = settingsOpen;
+  }, [settingsOpen]);
+
+  useEffect(() => {
+    autoplayRef.current = autoplay;
+  }, [autoplay]);
+
+  useEffect(() => {
+    onNextRef.current = onNext;
+  }, [onNext]);
+
+  useEffect(() => {
+    onProgressRef.current = onProgress;
+  }, [onProgress]);
+
+  // Reset only when videoId changes (never on Watch <-> Home switch!)
+  useEffect(() => {
+    if (!videoId) return;
     setMode(playback?.hasDirectStream ? 'direct' : 'embed');
     setSelectedItag(playback?.defaultItag || null);
     setCurrentTime(0);
     setDuration(0);
     setBuffered(0);
-    setBuffering(Boolean(playback?.hasDirectStream));
+    setBuffering(true);
+    setSettingsOpen(false);
+    setControlsVisible(true);
     savedOnceRef.current = false;
-  }, [videoId, playback?.hasDirectStream, playback?.defaultItag]);
+    userPausedRef.current = false;
+  }, [videoId]);
+
+  // If playback metadata arrives slightly after mount with direct streams available
+  useEffect(() => {
+    if (playback?.hasDirectStream && !selectedItag) {
+      setSelectedItag(playback.defaultItag || null);
+      setMode('direct');
+    }
+  }, [playback?.hasDirectStream, playback?.defaultItag, selectedItag]);
 
   const showFlash = useCallback((kind) => {
     setFlashIcon({ kind, id: Date.now() });
   }, []);
 
-  const bumpControls = useCallback(() => {
-    setControlsVisible(true);
+  // Strictly hide controls (and cursor) after 2 seconds of no mouse movement
+  const scheduleHide = useCallback((delay = AUTO_HIDE_MS) => {
     clearTimeout(hideTimerRef.current);
     hideTimerRef.current = setTimeout(() => {
-      if (videoRef.current && !videoRef.current.paused && !settingsOpen) {
+      if (playingRef.current && !settingsOpenRef.current) {
         setControlsVisible(false);
       }
-    }, 2800);
-  }, [settingsOpen]);
-
-  useEffect(() => {
-    return () => clearTimeout(hideTimerRef.current);
+    }, delay);
   }, []);
 
-  const togglePlay = useCallback(() => {
-    const v = videoRef.current;
-    if (!v) return;
-    if (v.paused) {
-      v.play().catch(() => {});
-      showFlash('play');
+  const bumpControls = useCallback(() => {
+    setControlsVisible(true);
+    scheduleHide(AUTO_HIDE_MS);
+  }, [scheduleHide]);
+
+  // Immediately schedule 2s hide when playback begins
+  useEffect(() => {
+    if (playing && !settingsOpen) {
+      scheduleHide(AUTO_HIDE_MS);
     } else {
-      v.pause();
-      showFlash('pause');
+      clearTimeout(hideTimerRef.current);
+      setControlsVisible(true);
     }
-    bumpControls();
-  }, [bumpControls, showFlash]);
+  }, [playing, settingsOpen, scheduleHide]);
+
+  useEffect(() => {
+    return () => {
+      clearTimeout(hideTimerRef.current);
+      clearInterval(ytPollRef.current);
+    };
+  }, []);
+
+  // Unified player controls (work identically for direct HTML5 <video> and YouTube IFrame API)
+  const unifiedPlay = useCallback(() => {
+    userPausedRef.current = false;
+    if (mode === 'direct' && videoRef.current) {
+      videoRef.current.play().catch(() => {});
+    } else if (ytPlayerRef.current?.playVideo) {
+      ytPlayerRef.current.playVideo();
+    }
+  }, [mode]);
+
+  const unifiedPause = useCallback(() => {
+    userPausedRef.current = true;
+    if (mode === 'direct' && videoRef.current) {
+      videoRef.current.pause();
+    } else if (ytPlayerRef.current?.pauseVideo) {
+      ytPlayerRef.current.pauseVideo();
+    }
+  }, [mode]);
+
+  const togglePlay = useCallback(() => {
+    if (playingRef.current) {
+      unifiedPause();
+      showFlash('pause');
+      setControlsVisible(true);
+      clearTimeout(hideTimerRef.current);
+    } else {
+      unifiedPlay();
+      showFlash('play');
+      bumpControls();
+    }
+  }, [unifiedPlay, unifiedPause, showFlash, bumpControls]);
+
+  const seekToTime = useCallback(
+    (secs) => {
+      const target = Math.max(0, Math.min(duration || secs || 0, secs));
+      if (mode === 'direct' && videoRef.current) {
+        videoRef.current.currentTime = target;
+      } else if (ytPlayerRef.current?.seekTo) {
+        ytPlayerRef.current.seekTo(target, true);
+      }
+      setCurrentTime(target);
+      bumpControls();
+    },
+    [mode, duration, bumpControls]
+  );
 
   const seekBy = useCallback(
     (delta) => {
-      const v = videoRef.current;
-      if (!v) return;
-      v.currentTime = Math.max(0, Math.min(v.duration || 0, v.currentTime + delta));
-      bumpControls();
+      let cur = currentTime;
+      if (mode === 'direct' && videoRef.current) cur = videoRef.current.currentTime;
+      else if (ytPlayerRef.current?.getCurrentTime) cur = ytPlayerRef.current.getCurrentTime();
+      seekToTime(cur + delta);
     },
-    [bumpControls]
+    [mode, currentTime, seekToTime]
+  );
+
+  // External seek signal (clickable timestamps in description!)
+  useEffect(() => {
+    if (seekSignal && typeof seekSignal.seconds === 'number') {
+      seekToTime(seekSignal.seconds);
+      unifiedPlay();
+    }
+  }, [seekSignal]);
+
+  const applyVolume = useCallback(
+    (nextVol, nextMuted) => {
+      const v = Math.max(0, Math.min(1, Number(nextVol)));
+      const m = Boolean(nextMuted);
+      setVolume(v);
+      setMuted(m);
+      localStorage.setItem('jx-tube-vol', String(v));
+      if (mode === 'direct' && videoRef.current) {
+        videoRef.current.volume = v;
+        videoRef.current.muted = m;
+      } else if (ytPlayerRef.current) {
+        ytPlayerRef.current.setVolume?.(Math.round(v * 100));
+        if (m) ytPlayerRef.current.mute?.();
+        else ytPlayerRef.current.unMute?.();
+      }
+    },
+    [mode]
   );
 
   const toggleMute = useCallback(() => {
-    const v = videoRef.current;
-    if (!v) return;
-    const next = !muted;
-    setMuted(next);
-    v.muted = next;
+    applyVolume(volume, !muted);
     bumpControls();
-  }, [muted, bumpControls]);
+  }, [applyVolume, volume, muted, bumpControls]);
 
   const toggleFullscreen = useCallback(() => {
     const el = frameRef.current;
@@ -149,6 +295,160 @@ export default function VideoPlayer({
     }
   }, []);
 
+  // Initialize YouTube IFrame JS API when in embed mode (controls: 0 so JX Neon Green controls take over!)
+  useEffect(() => {
+    if (mode !== 'embed' || !videoId) return;
+    let cancelled = false;
+
+    const mountPlayer = async () => {
+      const YT = await loadYouTubeIframeAPI();
+      if (cancelled || !ytContainerRef.current) return;
+
+      // Clean any previous player safely
+      try {
+        ytPlayerRef.current?.destroy?.();
+      } catch {
+        // ignore
+      }
+      ytContainerRef.current.innerHTML = '';
+      const mountEl = document.createElement('div');
+      ytContainerRef.current.appendChild(mountEl);
+
+      ytPlayerRef.current = new YT.Player(mountEl, {
+        width: '100%',
+        height: '100%',
+        videoId,
+        host: 'https://www.youtube-nocookie.com',
+        playerVars: {
+          autoplay: 1,
+          controls: 0,
+          rel: 0,
+          modestbranding: 1,
+          iv_load_policy: 3,
+          disablekb: 1,
+          fs: 0,
+          playsinline: 1,
+          origin: window.location.origin,
+          start: initialTime > 5 ? Math.floor(initialTime) : 0,
+        },
+        events: {
+          onReady: (evt) => {
+            if (cancelled) return;
+            const p = evt.target;
+            p.setVolume(Math.round(volume * 100));
+            if (muted) p.mute();
+            else p.unMute();
+            p.setPlaybackRate(rate);
+            setDuration(p.getDuration() || 0);
+            p.playVideo();
+            setBuffering(false);
+          },
+          onStateChange: (evt) => {
+            if (cancelled) return;
+            const st = evt.data;
+            // YT.PlayerState: -1 unstarted, 0 ended, 1 playing, 2 paused, 3 buffering, 5 cued
+            if (st === 1) {
+              setPlaying(true);
+              setBuffering(false);
+              setDuration(evt.target.getDuration?.() || 0);
+            } else if (st === 2) {
+              // If user switched tabs and didn't explicitly pause, keep playing in background!
+              if (document.hidden && !userPausedRef.current) {
+                setTimeout(() => {
+                  if (!userPausedRef.current) evt.target.playVideo?.();
+                }, 120);
+                return;
+              }
+              setPlaying(false);
+            } else if (st === 3) {
+              setBuffering(true);
+            } else if (st === 0) {
+              setPlaying(false);
+              if (autoplayRef.current) onNextRef.current?.();
+            }
+          },
+        },
+      });
+
+      clearInterval(ytPollRef.current);
+      ytPollRef.current = setInterval(() => {
+        const p = ytPlayerRef.current;
+        if (!p?.getCurrentTime) return;
+        const cur = p.getCurrentTime() || 0;
+        const dur = p.getDuration?.() || 0;
+        const frac = p.getVideoLoadedFraction?.() || 0;
+        setCurrentTime(cur);
+        if (dur > 0) {
+          setDuration(dur);
+          setBuffered(frac * dur);
+          if (Math.floor(cur) % 4 === 0) {
+            onProgressRef.current?.(cur, dur);
+          }
+        }
+      }, 250);
+    };
+
+    mountPlayer();
+
+    return () => {
+      cancelled = true;
+      clearInterval(ytPollRef.current);
+      try {
+        ytPlayerRef.current?.destroy?.();
+        ytPlayerRef.current = null;
+      } catch {
+        // ignore
+      }
+    };
+  }, [mode, videoId]);
+
+  // Keep playing continuously when user switches browser tabs or minimizes window
+  useEffect(() => {
+    const onVisibility = () => {
+      if (document.hidden) {
+        if (!userPausedRef.current && playingRef.current) {
+          // Ensure playback does not get suspended on tab switch
+          if (mode === 'direct' && videoRef.current?.paused) {
+            videoRef.current.play().catch(() => {});
+          } else if (mode === 'embed' && ytPlayerRef.current?.playVideo) {
+            setTimeout(() => {
+              if (!userPausedRef.current) {
+                ytPlayerRef.current?.playVideo?.();
+              }
+            }, 150);
+          }
+        }
+      }
+    };
+    document.addEventListener('visibilitychange', onVisibility);
+    return () => document.removeEventListener('visibilitychange', onVisibility);
+  }, [mode]);
+
+  // Media Session API: shows video artwork, title & background play/pause/next in Firefox & OS controls
+  useEffect(() => {
+    if (!('mediaSession' in navigator) || !video?.id) return;
+    try {
+      navigator.mediaSession.metadata = new MediaMetadata({
+        title: video.title || 'JX Tube',
+        artist: video.channelName || 'JX Tube',
+        album: 'JX Tube — Ad-Free',
+        artwork: video.thumbnail
+          ? [{ src: video.thumbnail, sizes: '1280x720', type: 'image/jpeg' }]
+          : [],
+      });
+      navigator.mediaSession.setActionHandler('play', () => unifiedPlay());
+      navigator.mediaSession.setActionHandler('pause', () => unifiedPause());
+      navigator.mediaSession.setActionHandler('nexttrack', () => onNextRef.current?.());
+      navigator.mediaSession.setActionHandler('seekbackward', () => seekBy(-10));
+      navigator.mediaSession.setActionHandler('seekforward', () => seekBy(10));
+      navigator.mediaSession.setActionHandler('seekto', (details) => {
+        if (typeof details.seekTime === 'number') seekToTime(details.seekTime);
+      });
+    } catch {
+      // ignore if unsupported
+    }
+  }, [video?.id, video?.title, video?.channelName, video?.thumbnail, unifiedPlay, unifiedPause, seekBy, seekToTime]);
+
   useEffect(() => {
     const onFs = () => setIsFullscreen(Boolean(document.fullscreenElement));
     document.addEventListener('fullscreenchange', onFs);
@@ -167,9 +467,9 @@ export default function VideoPlayer({
         togglePlay();
       } else if (k === 'm') {
         toggleMute();
-      } else if (k === 'f') {
+      } else if (k === 'f' && !isMini) {
         toggleFullscreen();
-      } else if (k === 't') {
+      } else if (k === 't' && !isMini) {
         onToggleTheater?.();
       } else if (k === 'j') {
         seekBy(-10);
@@ -181,47 +481,28 @@ export default function VideoPlayer({
       } else if (k === 'arrowright') {
         e.preventDefault();
         seekBy(5);
-      } else if (k === 'arrowup') {
+      } else if (k === 'arrowup' && !isMini) {
         e.preventDefault();
-        const next = Math.min(1, volume + 0.05);
-        setVolume(next);
-        if (videoRef.current) videoRef.current.volume = next;
-        localStorage.setItem('jx-tube-vol', String(next));
-      } else if (k === 'arrowdown') {
+        applyVolume(volume + 0.05, false);
+      } else if (k === 'arrowdown' && !isMini) {
         e.preventDefault();
-        const next = Math.max(0, volume - 0.05);
-        setVolume(next);
-        if (videoRef.current) videoRef.current.volume = next;
-        localStorage.setItem('jx-tube-vol', String(next));
-      } else if (/^[0-9]$/.test(k) && videoRef.current?.duration) {
-        const pct = Number(k) / 10;
-        videoRef.current.currentTime = videoRef.current.duration * pct;
+        applyVolume(volume - 0.05, false);
+      } else if (/^[0-9]$/.test(k) && duration > 0) {
+        seekToTime(duration * (Number(k) / 10));
       }
     };
     window.addEventListener('keydown', onKey);
     return () => window.removeEventListener('keydown', onKey);
-  }, [togglePlay, toggleMute, toggleFullscreen, onToggleTheater, seekBy, volume]);
-
-  const handleVolumeChange = (val) => {
-    const num = Number(val);
-    setVolume(num);
-    setMuted(num === 0);
-    localStorage.setItem('jx-tube-vol', String(num));
-    if (videoRef.current) {
-      videoRef.current.volume = num;
-      videoRef.current.muted = num === 0;
-    }
-  };
+  }, [togglePlay, toggleMute, toggleFullscreen, onToggleTheater, seekBy, seekToTime, applyVolume, volume, duration, isMini]);
 
   const handleQualitySwitch = (itag) => {
-    const v = videoRef.current;
-    const savedTime = v?.currentTime || 0;
-    const wasPlaying = v ? !v.paused : true;
+    const cur = videoRef.current?.currentTime || currentTime || 0;
+    const wasPlaying = playingRef.current;
     setSelectedItag(itag);
     setSettingsOpen(false);
     setTimeout(() => {
       if (videoRef.current) {
-        videoRef.current.currentTime = savedTime;
+        videoRef.current.currentTime = cur;
         if (wasPlaying) videoRef.current.play().catch(() => {});
       }
     }, 150);
@@ -229,8 +510,10 @@ export default function VideoPlayer({
 
   const handleRateSwitch = (r) => {
     setRate(r);
-    if (videoRef.current) videoRef.current.playbackRate = r;
+    if (mode === 'direct' && videoRef.current) videoRef.current.playbackRate = r;
+    else if (ytPlayerRef.current?.setPlaybackRate) ytPlayerRef.current.setPlaybackRate(r);
     setSettingsOpen(false);
+    bumpControls();
   };
 
   const handleScrubMove = (e) => {
@@ -242,11 +525,10 @@ export default function VideoPlayer({
   };
 
   const handleScrubClick = (e) => {
-    if (!scrubRef.current || !videoRef.current || !duration) return;
+    if (!scrubRef.current || !duration) return;
     const rect = scrubRef.current.getBoundingClientRect();
     const pct = Math.max(0, Math.min(1, (e.clientX - rect.left) / rect.width));
-    videoRef.current.currentTime = pct * duration;
-    bumpControls();
+    seekToTime(pct * duration);
   };
 
   const streamUrl =
@@ -254,13 +536,14 @@ export default function VideoPlayer({
       ? `/api/stream/${encodeURIComponent(videoId)}${selectedItag ? `?itag=${selectedItag}` : ''}`
       : '';
 
-  const playedPct = duration > 0 ? (currentTime / duration) * 100 : 0;
-  const bufferedPct = duration > 0 ? (buffered / duration) * 100 : 0;
+  const playedPct = duration > 0 ? Math.min(100, (currentTime / duration) * 100) : 0;
+  const bufferedPct = duration > 0 ? Math.min(100, (buffered / duration) * 100) : 0;
   const VolumeIcon = muted || volume === 0 ? VolumeX : volume < 0.5 ? Volume1 : Volume2;
+  const hideNow = playing && !controlsVisible && !settingsOpen;
 
   return (
-    <div style={{ position: 'relative' }}>
-      {ambientMode && thumbnail && !theaterMode && (
+    <div style={{ position: 'relative', width: '100%', height: '100%' }}>
+      {ambientMode && thumbnail && !theaterMode && !isMini && (
         <div
           className="yt-ambient-glow"
           style={{ backgroundImage: `url(${thumbnail})` }}
@@ -269,92 +552,176 @@ export default function VideoPlayer({
 
       <div
         ref={frameRef}
-        className="yt-player-frame"
+        className={`yt-player-frame ${isMini ? 'mini-frame' : ''} ${hideNow ? 'controls-hidden' : ''}`}
         onMouseMove={bumpControls}
+        onMouseEnter={bumpControls}
         onMouseLeave={() => {
-          if (playing && !settingsOpen) setControlsVisible(false);
+          if (playing && !settingsOpen) {
+            clearTimeout(hideTimerRef.current);
+            setControlsVisible(false);
+          }
         }}
       >
+        {/* MEDIA LAYER */}
         {mode === 'direct' && streamUrl ? (
+          <video
+            ref={videoRef}
+            key={`${videoId}-${selectedItag || 'def'}`}
+            src={streamUrl}
+            poster={thumbnail}
+            className="yt-player-video"
+            autoPlay
+            playsInline
+            onLoadedMetadata={(e) => {
+              const v = e.currentTarget;
+              setDuration(v.duration || 0);
+              v.volume = volume;
+              v.muted = muted;
+              v.playbackRate = rate;
+              if (!savedOnceRef.current && initialTime > 5 && initialTime < (v.duration || 0) - 10) {
+                v.currentTime = initialTime;
+                savedOnceRef.current = true;
+              }
+            }}
+            onPlay={() => {
+              setPlaying(true);
+              setBuffering(false);
+            }}
+            onPause={() => {
+              if (document.hidden && !userPausedRef.current) {
+                videoRef.current?.play().catch(() => {});
+                return;
+              }
+              setPlaying(false);
+              setControlsVisible(true);
+            }}
+            onWaiting={() => setBuffering(true)}
+            onCanPlay={() => setBuffering(false)}
+            onTimeUpdate={(e) => {
+              const v = e.currentTarget;
+              setCurrentTime(v.currentTime || 0);
+              if (v.buffered.length > 0) {
+                setBuffered(v.buffered.end(v.buffered.length - 1));
+              }
+              if (Math.floor(v.currentTime) % 4 === 0 && v.duration > 0) {
+                onProgressRef.current?.(v.currentTime, v.duration);
+              }
+            }}
+            onEnded={() => {
+              setPlaying(false);
+              setControlsVisible(true);
+              if (autoplayRef.current) onNextRef.current?.();
+            }}
+            onError={() => {
+              setMode('embed');
+              setBuffering(true);
+            }}
+          />
+        ) : (
+          <div
+            ref={ytContainerRef}
+            className="yt-iframe-container"
+            style={{ width: '100%', height: '100%', background: '#000' }}
+          />
+        )}
+
+        {/* Transparent overlay catches mousemove & clicks even over YouTube IFrame so 2s auto-hide ALWAYS works in Firefox */}
+        <div
+          className="yt-player-overlay-click"
+          onClick={() => {
+            if (isMini) onExpandMini?.();
+            else togglePlay();
+          }}
+          onDoubleClick={() => {
+            if (!isMini) toggleFullscreen();
+          }}
+          onMouseMove={bumpControls}
+        />
+
+        {buffering && (
+          <div className="yt-player-spinner">
+            <div className="yt-spinner-ring" />
+          </div>
+        )}
+
+        {flashIcon && !isMini && (
+          <div key={flashIcon.id} className="yt-player-flash-icon">
+            {flashIcon.kind === 'play' ? (
+              <Play size={30} fill="currentColor" />
+            ) : (
+              <Pause size={30} fill="currentColor" />
+            )}
+          </div>
+        )}
+
+        {/* MINI-PLAYER OVERLAY CONTROLS */}
+        {isMini ? (
           <>
-            <video
-              ref={videoRef}
-              key={`${videoId}-${selectedItag || 'def'}`}
-              src={streamUrl}
-              poster={thumbnail}
-              className="yt-player-video"
-              autoPlay
-              playsInline
-              onLoadedMetadata={(e) => {
-                const v = e.currentTarget;
-                setDuration(v.duration || 0);
-                v.volume = volume;
-                v.muted = muted;
-                v.playbackRate = rate;
-                if (!savedOnceRef.current && initialTime > 5 && initialTime < (v.duration || 0) - 10) {
-                  v.currentTime = initialTime;
-                  savedOnceRef.current = true;
-                }
-              }}
-              onPlay={() => {
-                setPlaying(true);
-                setBuffering(false);
-                bumpControls();
-              }}
-              onPause={() => {
-                setPlaying(false);
-                setControlsVisible(true);
-              }}
-              onWaiting={() => setBuffering(true)}
-              onCanPlay={() => setBuffering(false)}
-              onTimeUpdate={(e) => {
-                const v = e.currentTarget;
-                setCurrentTime(v.currentTime || 0);
-                if (v.buffered.length > 0) {
-                  setBuffered(v.buffered.end(v.buffered.length - 1));
-                }
-                if (Math.floor(v.currentTime) % 4 === 0 && v.duration > 0) {
-                  onProgress?.(v.currentTime, v.duration);
-                }
-              }}
-              onEnded={() => {
-                setPlaying(false);
-                setControlsVisible(true);
-                if (autoplay) onNext?.();
-              }}
-              onError={() => {
-                // Graceful fallback to privacy-enhanced embed player so playback never fails
-                setMode('embed');
-                setBuffering(false);
-              }}
-            />
-
-            <div
-              className="yt-player-overlay-click"
-              onClick={togglePlay}
-              onDoubleClick={toggleFullscreen}
-            />
-
-            {buffering && (
-              <div className="yt-player-spinner">
-                <div className="yt-spinner-ring" />
-              </div>
-            )}
-
-            {flashIcon && (
-              <div key={flashIcon.id} className="yt-player-flash-icon">
-                {flashIcon.kind === 'play' ? <Play size={30} fill="currentColor" /> : <Pause size={30} fill="currentColor" />}
-              </div>
-            )}
-
-            <div className={`yt-player-top-badge ${controlsVisible ? '' : 'hidden'}`}>
+            <div className={`yt-mini-hover-bar ${controlsVisible || !playing ? '' : 'hidden'}`}>
+              <button
+                className="yt-ctrl-btn"
+                onClick={(e) => {
+                  e.stopPropagation();
+                  togglePlay();
+                }}
+                title={playing ? 'Pause' : 'Play'}
+              >
+                {playing ? (
+                  <Pause size={20} fill="currentColor" />
+                ) : (
+                  <Play size={20} fill="currentColor" />
+                )}
+              </button>
+              <button
+                className="yt-ctrl-btn"
+                onClick={(e) => {
+                  e.stopPropagation();
+                  toggleMute();
+                }}
+                title={muted ? 'Unmute' : 'Mute'}
+              >
+                <VolumeIcon size={18} />
+              </button>
+              <div style={{ flex: 1 }} />
+              <button
+                className="yt-ctrl-btn"
+                onClick={(e) => {
+                  e.stopPropagation();
+                  onExpandMini?.();
+                }}
+                title="Expand to Watch page"
+              >
+                <Maximize2 size={17} />
+              </button>
+              <button
+                className="yt-ctrl-btn"
+                onClick={(e) => {
+                  e.stopPropagation();
+                  onCloseMini?.();
+                }}
+                title="Close player"
+              >
+                <X size={18} />
+              </button>
+            </div>
+            <div className="yt-mini-progress-bar">
+              <div
+                className="yt-mini-progress-fill"
+                style={{ width: `${playedPct}%` }}
+              />
+            </div>
+          </>
+        ) : (
+          <>
+            {/* Top Ad-Free Badge (also auto-hides after 2s!) */}
+            <div className={`yt-player-top-badge ${hideNow ? 'hidden' : ''}`}>
               <ShieldCheck size={14} />
-              <span>JX AD-FREE DIRECT</span>
+              <span>{mode === 'direct' ? 'JX AD-FREE DIRECT' : 'JX AD-FREE PLAYER'}</span>
             </div>
 
             {settingsOpen && (
               <div className="yt-player-settings-pop" onClick={(e) => e.stopPropagation()}>
-                {playback?.options?.length > 0 && (
+                {mode === 'direct' && playback?.options?.length > 0 && (
                   <>
                     <div className="yt-ps-heading">Quality</div>
                     {playback.options.map((opt) => (
@@ -369,8 +736,15 @@ export default function VideoPlayer({
                     ))}
                   </>
                 )}
-                <div className="yt-ps-heading" style={{ marginTop: 6 }}>Playback Speed</div>
-                <div style={{ display: 'grid', gridTemplateColumns: 'repeat(4, 1fr)', gap: 4, padding: '4px 12px 8px' }}>
+                <div className="yt-ps-heading" style={{ marginTop: 4 }}>Playback Speed</div>
+                <div
+                  style={{
+                    display: 'grid',
+                    gridTemplateColumns: 'repeat(4, 1fr)',
+                    gap: 4,
+                    padding: '4px 12px 8px',
+                  }}
+                >
                   {SPEEDS.map((s) => (
                     <button
                       key={s}
@@ -391,11 +765,12 @@ export default function VideoPlayer({
               </div>
             )}
 
+            {/* Full Custom Neon-Green Controls Bar (auto-hides strictly after 2s!) */}
             <div
-              className={`yt-player-controls ${controlsVisible ? '' : 'hidden'}`}
+              className={`yt-player-controls ${hideNow ? 'hidden' : ''}`}
               onClick={(e) => e.stopPropagation()}
+              onMouseMove={bumpControls}
             >
-              {/* Neon Green Scrub Bar */}
               <div
                 ref={scrubRef}
                 className="yt-scrub-wrap"
@@ -415,7 +790,6 @@ export default function VideoPlayer({
                 </div>
               </div>
 
-              {/* Control Buttons Row */}
               <div className="yt-ctrl-row">
                 <div className="yt-ctrl-group">
                   <button
@@ -454,7 +828,7 @@ export default function VideoPlayer({
                       max="1"
                       step="0.02"
                       value={muted ? 0 : volume}
-                      onChange={(e) => handleVolumeChange(e.target.value)}
+                      onChange={(e) => applyVolume(e.target.value, Number(e.target.value) === 0)}
                       className="yt-volume-slider"
                       aria-label="Volume"
                     />
@@ -482,13 +856,15 @@ export default function VideoPlayer({
                     <Settings size={18} />
                   </button>
 
-                  <button
-                    className="yt-ctrl-btn"
-                    onClick={togglePiP}
-                    title="Picture-in-Picture"
-                  >
-                    <PictureInPicture2 size={18} />
-                  </button>
+                  {mode === 'direct' && (
+                    <button
+                      className="yt-ctrl-btn"
+                      onClick={togglePiP}
+                      title="Picture-in-Picture"
+                    >
+                      <PictureInPicture2 size={18} />
+                    </button>
+                  )}
 
                   <button
                     className={`yt-ctrl-btn ${theaterMode ? 'active' : ''}`}
@@ -509,37 +885,6 @@ export default function VideoPlayer({
               </div>
             </div>
           </>
-        ) : (
-          <div style={{ width: '100%', height: '100%', position: 'relative' }}>
-            <iframe
-              src={
-                playback?.embedUrl ||
-                `https://www.youtube-nocookie.com/embed/${videoId}?autoplay=1&rel=0&modestbranding=1`
-              }
-              title="JX Tube Player"
-              allow="accelerometer; autoplay; clipboard-write; encrypted-media; gyroscope; picture-in-picture; fullscreen"
-              allowFullScreen
-              style={{ width: '100%', height: '100%', border: 'none' }}
-            />
-            {playback?.hasDirectStream && (
-              <button
-                onClick={() => setMode('direct')}
-                style={{
-                  position: 'absolute',
-                  top: 12,
-                  right: 12,
-                  padding: '6px 12px',
-                  borderRadius: 999,
-                  background: 'var(--jx-accent)',
-                  color: 'var(--jx-accent-ink)',
-                  fontWeight: 700,
-                  fontSize: 12,
-                }}
-              >
-                Switch to Ad-Free Direct
-              </button>
-            )}
-          </div>
         )}
       </div>
     </div>
